@@ -17,9 +17,11 @@ internal object AgentNotice {
     private const val CHANNEL_ID = "agent_done"
     private const val NOTIFICATION_ID = 4108
     internal const val ACTION_REPLY = "dev.droiddev.agent.REPLY"
+    internal const val ACTION_OPEN = "dev.droiddev.agent.OPEN"
     internal const val ACTION_ALLOW = "dev.droiddev.agent.ALLOW"
     internal const val ACTION_DENY = "dev.droiddev.agent.DENY"
     internal const val EXTRA_APPROVAL = "approval"
+    internal const val EXTRA_CHAT = "chat"
     internal const val KEY_TEXT = "text"
 
     /** Set by the chat screen while it is visible. */
@@ -27,12 +29,17 @@ internal object AgentNotice {
 
     enum class Kind { DONE, FAILED, QUESTION, APPROVAL }
 
-    fun post(context: Context, kind: Kind, text: String) {
-        if (onScreen()) return
+    /** Each chat has its own notification, so replies from two working chats do not replace each other. */
+    private fun id(chat: String?) = NOTIFICATION_ID + ((chat ?: "").hashCode() and 0xffff)
+
+    fun post(context: Context, run: AgentHost.Run, kind: Kind, text: String) {
+        if (run === AgentHost.current && onScreen()) return
+        val chat = run.chat
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(NotificationChannel(CHANNEL_ID, context.getString(R.string.agent_done_channel), NotificationManager.IMPORTANCE_DEFAULT))
-        val open = PendingIntent.getActivity(context, 2,
-            Intent(context, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+        val open = PendingIntent.getActivity(context, id(chat),
+            Intent(context, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                .setAction(ACTION_OPEN).putExtra(EXTRA_CHAT, chat),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val title = context.getString(when (kind) {
             Kind.DONE -> R.string.agent_done
@@ -44,33 +51,39 @@ internal object AgentNotice {
             .setSmallIcon(R.drawable.ic_stat_agent)
             .setContentTitle(title)
             .setContentText(text)
+            .setSubText(chatTitle(run))
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(open)
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_MESSAGE)
         if (kind == Kind.APPROVAL) {
-            val id = AgentHost.approvals.firstOrNull()?.id
-            if (id != null) {
-                builder.addAction(Notification.Action.Builder(null, context.getString(R.string.agent_allow), action(context, ACTION_ALLOW, id, 3)).build())
-                builder.addAction(Notification.Action.Builder(null, context.getString(R.string.agent_deny), action(context, ACTION_DENY, id, 4)).build())
+            val approval = run.approvals.firstOrNull()?.id
+            if (approval != null) {
+                builder.addAction(Notification.Action.Builder(null, context.getString(R.string.agent_allow), action(context, ACTION_ALLOW, approval, chat, 1)).build())
+                builder.addAction(Notification.Action.Builder(null, context.getString(R.string.agent_deny), action(context, ACTION_DENY, approval, chat, 2)).build())
             }
         } else {
-            val reply = PendingIntent.getBroadcast(context, 5, Intent(context, AgentNoticeReceiver::class.java).setAction(ACTION_REPLY),
+            val reply = PendingIntent.getBroadcast(context, id(chat) * 4 + 3,
+                Intent(context, AgentNoticeReceiver::class.java).setAction(ACTION_REPLY).putExtra(EXTRA_CHAT, chat),
                 PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             builder.addAction(Notification.Action.Builder(null, context.getString(R.string.agent_reply), reply)
                 .addRemoteInput(RemoteInput.Builder(KEY_TEXT).setLabel(context.getString(R.string.agent_reply_hint)).build())
                 .setAllowGeneratedReplies(false)
                 .build())
         }
-        runCatching { manager.notify(NOTIFICATION_ID, builder.build()) }
+        runCatching { manager.notify(id(chat), builder.build()) }
     }
 
-    private fun action(context: Context, action: String, approval: String, request: Int) = PendingIntent.getBroadcast(context, request,
-        Intent(context, AgentNoticeReceiver::class.java).setAction(action).putExtra(EXTRA_APPROVAL, approval),
+    /** The chat's first message, so two chats' notifications can be told apart. */
+    private fun chatTitle(run: AgentHost.Run): String? =
+        (run.entries.firstOrNull { it is AgentHost.Entry.Asked } as? AgentHost.Entry.Asked)?.text?.let { firstLine(it).take(60) }
+
+    private fun action(context: Context, action: String, approval: String, chat: String?, slot: Int) = PendingIntent.getBroadcast(context, id(chat) * 4 + slot,
+        Intent(context, AgentNoticeReceiver::class.java).setAction(action).putExtra(EXTRA_APPROVAL, approval).putExtra(EXTRA_CHAT, chat),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
-    fun clear(context: Context) {
-        context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+    fun clear(context: Context, chat: String?) {
+        context.getSystemService(NotificationManager::class.java)?.cancel(id(chat))
     }
 
     private fun onScreen(): Boolean {
@@ -84,17 +97,17 @@ class AgentNoticeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
         AgentHost.refresh(app)
+        val chat = intent.getStringExtra(AgentNotice.EXTRA_CHAT)
         when (intent.action) {
             AgentNotice.ACTION_ALLOW, AgentNotice.ACTION_DENY -> {
-                val id = intent.getStringExtra(AgentNotice.EXTRA_APPROVAL)
-                val approval = AgentHost.approvals.firstOrNull { it.id == id } ?: return AgentNotice.clear(app)
-                AgentHost.answer(app, approval, intent.action == AgentNotice.ACTION_ALLOW)
-                AgentNotice.clear(app)
+                AgentHost.approval(intent.getStringExtra(AgentNotice.EXTRA_APPROVAL))
+                    ?.let { AgentHost.answer(app, it, intent.action == AgentNotice.ACTION_ALLOW) }
+                AgentNotice.clear(app, chat)
             }
             AgentNotice.ACTION_REPLY -> {
                 val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(AgentNotice.KEY_TEXT)?.toString()?.trim()
-                AgentNotice.clear(app)
-                if (!text.isNullOrEmpty()) AgentHost.send(app, text)
+                AgentNotice.clear(app, chat)
+                if (!text.isNullOrEmpty()) AgentHost.sendTo(app, chat, text)
             }
         }
     }

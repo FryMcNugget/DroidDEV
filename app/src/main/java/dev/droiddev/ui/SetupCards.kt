@@ -182,7 +182,7 @@ internal fun VoiceCard() {
     val resumes = rememberResumes()
     val ready = remember(resumes) { voiceReady(context) }
     var setup by remember { mutableStateOf(false) }
-    remember { AgentSpeech.load(context) }
+    remember { AgentSpeech.load(context); true }
     Card(stringResource(R.string.voice_title)) {
         CheckRow(
             if (ready) CheckState.OK else CheckState.WARN, stringResource(R.string.voice_dictation),
@@ -237,6 +237,8 @@ internal fun ProjectsCard() {
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for ((label, what) in TEMPLATES) SecondaryButton(stringResource(label), compact = true, enabled = name.isNotBlank()) {
                     val dir = "${dev.droiddev.agent.AgentHost.workspace(context)}/$name"
+                    // Its own chat, so a template starts even while another chat works.
+                    dev.droiddev.agent.AgentHost.forget(context)
                     dev.droiddev.agent.AgentHost.send(context,
                         "Create $what called $name in $dir: package dev.${name.lowercase().replace(Regex("[^a-z0-9]"), "")}, a Gradle wrapper, " +
                             "git init with a .gitignore, then build it with ./gradlew assembleDebug, install it with `phone install` and launch it. " +

@@ -18,7 +18,7 @@ class AgentHostService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            AgentHost.stop(this)
+            AgentHost.stopAll(this)
             return START_NOT_STICKY
         }
         awaiting = (awaiting - 1).coerceAtLeast(0)
@@ -69,7 +69,7 @@ class AgentHostService : Service() {
         fun backgroundDone(context: Context) {
             if (!waiting) return
             waiting = false
-            if (AgentHost.state != AgentHost.State.WORKING) stop(context)
+            if (AgentHost.working().isEmpty()) stop(context)
         }
 
         fun setupStarted(context: Context) {
@@ -79,7 +79,7 @@ class AgentHostService : Service() {
 
         fun setupEnded(context: Context) {
             setupSteps = (setupSteps - 1).coerceAtLeast(0)
-            if (AgentHost.state != AgentHost.State.WORKING) stop(context)
+            if (AgentHost.working().isEmpty()) stop(context)
         }
 
         /** Refreshes the notification with the current step; unchanged text is not re-posted. */
@@ -98,11 +98,13 @@ class AgentHostService : Service() {
             AgentSetup.detail[AgentSetup.Step.GITHUB]?.takeIf {
                 AgentSetup.status[AgentSetup.Step.GITHUB] == AgentSetup.Status.WORKING && it.startsWith("GitHub device code:")
             }?.let { return it }
-            if (AgentHost.state != AgentHost.State.WORKING)
-                return context.getString(if (waiting && setupSteps == 0) R.string.agent_waiting_background else R.string.agent_setting_up)
-            val tool = AgentHost.running()
-            val elapsed = minutes((SystemClock.elapsedRealtime() - AgentHost.turnStarted) / 1000)
-            return if (tool != null) "${tool.tool} · ${tool.detail}".take(120) + " · $elapsed" else context.getString(R.string.agent_thinking_for, elapsed)
+            val working = AgentHost.working()
+            val run = working.firstOrNull { it === AgentHost.current } ?: working.firstOrNull()
+                ?: return context.getString(if (waiting && setupSteps == 0) R.string.agent_waiting_background else R.string.agent_setting_up)
+            val tool = AgentHost.running(run)
+            val elapsed = minutes((SystemClock.elapsedRealtime() - run.turnStarted) / 1000)
+            val step = if (tool != null) "${tool.tool} · ${tool.detail}".take(120) + " · $elapsed" else context.getString(R.string.agent_thinking_for, elapsed)
+            return if (working.size > 1) context.getString(R.string.agent_chats_working, working.size) + " · " + step else step
         }
 
         private fun minutes(seconds: Long) = if (seconds < 60) "${seconds.coerceAtLeast(0)}s" else "${seconds / 60}m ${seconds % 60}s"

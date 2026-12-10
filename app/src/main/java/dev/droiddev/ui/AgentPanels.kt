@@ -143,7 +143,7 @@ internal fun AgentHistory(modifier: Modifier, onOpened: () -> Unit) {
         if (shown.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             Text(stringResource(R.string.agent_history_no_match), fontSize = 15.sp, color = pal.onSurfaceVariant)
         } else LazyColumn(Modifier.weight(1f).fillMaxWidth().clip(Shape14).background(colors.surface).border(1.dp, pal.line, Shape14)) {
-            items(shown, key = { it.id }) { chat -> AgentHistoryRow(chat, working, onOpened) { version++ } }
+            items(shown, key = { it.id }) { chat -> AgentHistoryRow(chat, onOpened) { version++ } }
         }
     }
 }
@@ -171,23 +171,27 @@ private fun AgentHistorySearch(query: String, onQuery: (String) -> Unit) {
 }
 
 @Composable
-private fun AgentHistoryRow(chat: AgentChats.Chat, working: Boolean, onOpened: () -> Unit, onDeleted: () -> Unit) {
+private fun AgentHistoryRow(chat: AgentChats.Chat, onOpened: () -> Unit, onDeleted: () -> Unit) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val pal = LocalPalette.current
     Column {
         var armed by remember(chat.id) { mutableStateOf(false) }
         val current = chat.id == AgentHost.chat
+        val working = AgentHost.isWorking(chat.id)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().heightIn(min = 62.dp)
-                .clickable(enabled = !working || current) {
+                .clickable {
                     AgentHost.open(context, chat.id)
                     onOpened()
                 }
                 .background(if (current) pal.primary.copy(alpha = 0.12f) else colors.surface)
                 .padding(horizontal = 14.dp, vertical = 10.dp).testTag("agent-chat"),
         ) {
+            if (working) androidx.compose.material3.CircularProgressIndicator(
+                Modifier.padding(end = 10.dp).size(14.dp), strokeWidth = 2.dp, color = pal.primary,
+            )
             Column(Modifier.weight(1f)) {
                 Text(chat.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = colors.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
@@ -201,7 +205,7 @@ private fun AgentHistoryRow(chat: AgentChats.Chat, working: Boolean, onOpened: (
             }
             SecondaryButton(
                 stringResource(if (armed) R.string.agent_storage_confirm else R.string.agent_history_delete), compact = true,
-                enabled = !(current && working),
+                enabled = !working,
             ) {
                 if (armed) {
                     AgentHost.delete(context, chat.id)

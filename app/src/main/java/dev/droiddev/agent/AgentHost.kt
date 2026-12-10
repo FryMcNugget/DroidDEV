@@ -74,10 +74,82 @@ object AgentHost {
         "To have the user pick between options, end your reply with a fenced code block whose language is choices, one short option per line, " +
         "and end your turn: DroidDEV shows them as buttons and sends the one picked as the next message."
 
-    val entries = mutableStateListOf<Entry>()
-    val queue = mutableStateListOf<Queued>()
-    var state by mutableStateOf(State.IDLE)
+    /**
+     * One conversation and what runs for it. Each chat has its own CLI process, so several can work at once;
+     * the one on screen is [current], and the fields below with the same names read it.
+     */
+    class Run internal constructor(chat: String?) {
+        val entries = mutableStateListOf<Entry>()
+        val queue = mutableStateListOf<Queued>()
+        /** Tool calls of the running turn that wait for the user, oldest first. */
+        val approvals = mutableStateListOf<Approval>()
+        var state by mutableStateOf(State.IDLE)
+            internal set
+        var chat by mutableStateOf(chat)
+            internal set
+        /** A reply finished since the conversation was last on screen. */
+        var unseen by mutableStateOf(false)
+            internal set
+        var failed by mutableStateOf(false)
+            internal set
+        /** Text and thinking of the reply being written. */
+        var live by mutableStateOf("")
+            internal set
+        var liveThinking by mutableStateOf("")
+            internal set
+        /** When the current turn started, on [SystemClock.elapsedRealtime]. */
+        var turnStarted by mutableLongStateOf(0L)
+            internal set
+        /** Tokens in the conversation's context after its last step. */
+        var context by mutableLongStateOf(0L)
+            internal set
+        /** Tokens the model's context can hold; 0 until a turn has told. */
+        var window by mutableLongStateOf(0L)
+            internal set
+
+        /** The CLI this chat belongs to, which a later switch of [AgentHost.harness] does not change. */
+        internal var harness: AgentHarness = ClaudeCode
+        internal var approvalNoticed = false
+        internal var turn: Turn? = null
+        /**
+         * The CLI process when it takes its messages over stdin. It outlives a turn, so work it started in the
+         * background can wake it: the answer to a finished task then arrives without a message from the user.
+         */
+        internal var session: Turn? = null
+        internal var sessionKey: String? = null
+        /** The running turn is one the CLI started itself, not an answer to the user. */
+        internal var background = false
+        /** Counts turns, so a process that starts after its turn was stopped is not adopted by the next one. */
+        internal var generation = 0
+        /** The turn now running resends a message that got no reply, so it is not resent again. */
+        internal var retrying = false
+        internal var resend: Runnable? = null
+        internal var conversation: String? = null
+        internal var turnPlanned = false
+        /** A tool call in this CLI process started work that can wake it after its turn (run_in_background). */
+        internal var launchedBackground = false
+        internal val reap = Runnable { if (state != State.WORKING) { dropSession(this); retire(this) } }
+    }
+
+    var current by mutableStateOf(Run(null))
         private set
+    /** Chats besides [current] whose CLI still runs: working, or waiting for background work to wake it. */
+    private val others = mutableStateListOf<Run>()
+
+    val entries get() = current.entries
+    val queue get() = current.queue
+    val approvals get() = current.approvals
+    val state: State get() = if (!installed) State.MISSING else current.state
+    val chat get() = current.chat
+    val unseen get() = current.unseen
+    val failed get() = current.failed
+    val live get() = current.live
+    val liveThinking get() = current.liveThinking
+    val turnStarted get() = current.turnStarted
+    val context get() = current.context
+    val window get() = current.window
+    val turnPid: Int get() = current.turn?.pid ?: 0
+
     var installed by mutableStateOf(false)
         private set
     /** The Linux runtime is there, so the agent can be set up. */
@@ -96,37 +168,13 @@ object AgentHost {
     /** The chosen [AgentHarness.Permission] of [harness]; asking first until the user picks another. */
     var permission by mutableStateOf(AgentHarness.ASK)
         private set
-    /** Tool calls of the running turn that wait for the user, oldest first. */
-    val approvals = mutableStateListOf<Approval>()
-    private var approvalNoticed = false
-    var chat by mutableStateOf<String?>(null)
-        private set
-    /** A reply finished since the conversation was last on screen. */
-    var unseen by mutableStateOf(false)
-        private set
-    var failed by mutableStateOf(false)
-        private set
-    /** Text and thinking of the reply being written. */
-    var live by mutableStateOf("")
-        private set
-    var liveThinking by mutableStateOf("")
-        private set
-    /** When the current turn started, on [SystemClock.elapsedRealtime]. */
-    var turnStarted by mutableLongStateOf(0L)
-        private set
     var now by mutableLongStateOf(0L)
-        private set
-    /** Tokens in the conversation's context after its last step. */
-    var context by mutableLongStateOf(0L)
-        private set
-    /** Tokens the model's context can hold; 0 until a turn has told. */
-    var window by mutableLongStateOf(0L)
         private set
     /** The account's plan limits as [harness] last reported them. */
     var limits by mutableStateOf<List<Limit>>(emptyList())
         private set
 
-    private class Turn(val process: Process, val pid: Int, val protocol: AgentProtocol, val stdin: java.io.OutputStream) {
+    internal class Turn(val process: Process, val pid: Int, val protocol: AgentProtocol, val stdin: java.io.OutputStream) {
         fun write(lines: List<String>) = synchronized(this) { stdin.apply { lines.forEach { write((it + "\n").toByteArray()) }; flush() } }
 
         var writingGeneration: Int? = null
@@ -136,33 +184,29 @@ object AgentHost {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private var turn: Turn? = null
-    /**
-     * The CLI process when it takes its messages over stdin. It outlives a turn, so work it started in the
-     * background can wake it: the answer to a finished task then arrives without a message from the user.
-     */
-    private var session: Turn? = null
-    private var sessionKey: String? = null
-    /** The running turn is one the CLI started itself, not an answer to the user. */
-    private var background = false
-    private val reap = Runnable { if (state != State.WORKING) dropSession() }
-    /** Counts turns, so a process that starts after its turn was stopped is not adopted by the next one. */
-    private var generation = 0
-    /** The turn now running resends a message that got no reply, so it is not resent again. */
-    private var retrying = false
-    private var resend: Runnable? = null
-    private var conversation: String? = null
-    private var turnPlanned = false
     private var loaded = false
     private var appContext: Context? = null
-    /** A tool call in this CLI process started work that can wake it after its turn (run_in_background). */
-    private var launchedBackground = false
 
-    val turnPid: Int get() = turn?.pid ?: 0
+    private fun all(): List<Run> = listOf(current) + others.filter { it !== current }
+
+    /** Every chat whose agent is working now. */
+    fun working(): List<Run> = all().filter { it.state == State.WORKING }
+
+    fun isWorking(chat: String?): Boolean = chat != null && working().any { it.chat == chat }
+
+    private fun runFor(chat: String?): Run? = chat?.let { id -> all().firstOrNull { it.chat == id } }
+
+    /** A chat left in the background stays only while its CLI does something. */
+    private fun retire(run: Run) {
+        if (run === current || run.state == State.WORKING || run.session != null) return
+        others.remove(run)
+    }
+
+    private fun waitingForBackground() = all().any { it.session != null && it.launchedBackground }
 
     fun seen() {
-        unseen = false
-        appContext?.let { AgentNotice.clear(it) }
+        current.unseen = false
+        appContext?.let { AgentNotice.clear(it, current.chat) }
     }
 
     fun refresh(context: Context) {
@@ -178,60 +222,77 @@ object AgentHost {
         limits = decodeLimits(prefs(app).getString(limitsKey(harness), null))
         available = LinuxRuntime.hasRootfs(app)
         installed = harness.files.all { guestFileExists(app, it) }
-        if (!installed) state = State.MISSING else if (state == State.MISSING) state = State.IDLE
+        if (current.chat == null && current.state != State.WORKING) current.harness = harness
         if (!loaded) {
             loaded = true
             val migrated = AgentChats.migrate(app, harness.id, prefs(app).getString(LEGACY_CONVERSATION_KEY, null))
             if (migrated != null) prefs(app).edit().remove(LEGACY_CONVERSATION_KEY).putString(CHAT_KEY, migrated).apply()
-            prefs(app).getString(CHAT_KEY, null)?.let { load(app, it) }
+            prefs(app).getString(CHAT_KEY, null)?.let { id -> load(app, id)?.let { current = it } }
             tick()
         }
     }
 
-    private fun load(app: Context, id: String) {
+    private fun load(app: Context, id: String): Run? {
         val file = AgentChats.file(app, id)
-        if (!file.isFile) return
+        if (!file.isFile) return null
         val loaded = AgentChats.read(file)
-        if (chat != id) AgentAttachments.pending.clear()
-        chat = id
-        conversation = loaded.conversation
-        entries.clear()
-        entries.addAll(loaded.entries)
-        val last = loaded.entries.lastOrNull { it is Entry.Finished && (it.usage?.context ?: 0) > 0 } as? Entry.Finished
-        context = last?.usage?.context ?: 0
-        window = last?.usage?.window ?: 0
+        return Run(id).apply {
+            harness = AgentHarness.byId(loaded.harness)
+            conversation = loaded.conversation
+            entries.addAll(loaded.entries)
+            val last = loaded.entries.lastOrNull { it is Entry.Finished && (it.usage?.context ?: 0) > 0 } as? Entry.Finished
+            context = last?.usage?.context ?: 0
+            window = last?.usage?.window ?: 0
+        }
+    }
+
+    /** Puts [run] on screen; the chat it replaces keeps going if its agent is busy. */
+    private fun show(app: Context, run: Run) {
+        val leaving = current
+        if (leaving === run) return
+        if (leaving.chat != run.chat) AgentAttachments.pending.clear()
+        if (leaving.state != State.WORKING && !leaving.launchedBackground) dropSession(leaving)
+        if ((leaving.state == State.WORKING || leaving.session != null) && leaving !in others) others += leaving
+        others.remove(run)
+        current = run
+        run.unseen = false
+        AgentNotice.clear(app, run.chat)
+        prefs(app).edit().apply { run.chat?.let { putString(CHAT_KEY, it) } ?: remove(CHAT_KEY) }.apply()
     }
 
     /** Opens a kept conversation, switching to the CLI it belongs to. */
     fun open(context: Context, id: String) {
         val app = context.applicationContext
-        if (state == State.WORKING || id == chat) return
-        val harnessId = AgentChats.read(AgentChats.file(app, id)).harness
-        if (harnessId != null && harnessId != harness.id) {
+        if (id == current.chat) return
+        val run = runFor(id) ?: load(app, id) ?: return
+        if (run.harness.id != harness.id) {
             if (AgentSetup.busy) return
-            prefs(app).edit().putString(HARNESS_KEY, harnessId).apply()
+            prefs(app).edit().putString(HARNESS_KEY, run.harness.id).apply()
             AgentSetup.forget()
             refresh(app)
         }
-        dropSession()
-        load(app, id)
-        prefs(app).edit().putString(CHAT_KEY, id).apply()
+        show(app, run)
     }
 
     fun delete(context: Context, id: String) {
-        if (id == chat) {
-            if (state == State.WORKING) return
-            forget(context)
+        val app = context.applicationContext
+        runFor(id)?.let { run ->
+            if (run.state == State.WORKING) return
+            if (run === current) forget(app)
+            dropSession(run)
+            others.remove(run)
         }
-        AgentChats.delete(context.applicationContext, id)
+        AgentChats.delete(app, id)
+        File(app.filesDir, turnLog(id)).delete()
+        File(app.filesDir, turnLog(id) + ".1").delete()
     }
 
     @VisibleForTesting
     internal fun interrupted(entries: List<Entry>) = entries.isNotEmpty() && entries.last() !is Entry.Finished
 
-    /** Switches the agent CLI; a conversation belongs to one CLI, so a new one starts. */
+    /** Switches the agent CLI; a conversation belongs to one CLI, so a new one starts. Chats already working go on with theirs. */
     fun choose(context: Context, choice: AgentHarness) {
-        if (choice == harness || state == State.WORKING || AgentSetup.busy) return
+        if (choice == harness || current.state == State.WORKING || AgentSetup.busy) return
         forget(context)
         AgentSetup.forget()
         prefs(context).edit().putString(HARNESS_KEY, choice.id).apply()
@@ -260,75 +321,94 @@ object AgentHost {
         prefs(context).edit().putString(permissionKey(harness), id).apply()
     }
 
+    /** The approval [approvalId] in whichever chat waits on it. */
+    fun approval(approvalId: String?): Approval? = all().firstNotNullOfOrNull { run -> run.approvals.firstOrNull { it.id == approvalId } }
+
     /** Lets the CLI run [approval]'s tool call, or tells it the user said no. */
     fun answer(context: Context, approval: Approval, allow: Boolean) {
-        if (!approvals.remove(approval)) return
-        val running = turn ?: session ?: return
+        val run = all().firstOrNull { approval in it.approvals } ?: return
+        if (!run.approvals.remove(approval)) return
+        val running = run.turn ?: run.session ?: return
         val line = running.protocol.answer(approval, allow)
         val app = context.applicationContext
-        val current = harness
-        Thread({ runCatching { running.write(listOf(line)) }.onFailure { lost(app, running, current, it) } }, "agent-approval").start()
-        approvalsChanged(app)
+        val cli = run.harness
+        Thread({ runCatching { running.write(listOf(line)) }.onFailure { lost(app, run, running, cli, it) } }, "agent-approval").start()
+        approvalsChanged(app, run)
     }
 
     /** The approval notice goes once nothing waits on the user any more. */
-    private fun approvalsChanged(app: Context) {
-        if (approvals.isNotEmpty() || !approvalNoticed) return
-        approvalNoticed = false
-        AgentNotice.clear(app)
+    private fun approvalsChanged(app: Context, run: Run) {
+        if (run.approvals.isNotEmpty() || !run.approvalNoticed) return
+        run.approvalNoticed = false
+        AgentNotice.clear(app, run.chat)
     }
 
     /**
      * A line the CLI waits for could not be written, so it would wait forever: its process ends, which ends
      * the turn, and the chat says why. A request that may have reached it is not sent again.
      */
-    private fun lost(app: Context, from: Turn, current: AgentHarness, error: Throwable) {
-        Log.w(TAG, "could not write to ${current.name}", error)
-        main.post { if (turn === from || session === from) record(app, Entry.Notice("Could not write to ${current.name}: ${error.message ?: error.javaClass.simpleName}")) }
+    private fun lost(app: Context, run: Run, from: Turn, cli: AgentHarness, error: Throwable) {
+        Log.w(TAG, "could not write to ${cli.name}", error)
+        main.post { if (run.turn === from || run.session === from) record(app, run, Entry.Notice("Could not write to ${cli.name}: ${error.message ?: error.javaClass.simpleName}")) }
         AgentProcesses.killTree(from.pid)
         from.process.destroy()
     }
 
     fun models(context: Context) = harness.models(LinuxRuntime.rootDir(context.applicationContext))
 
-    /** Sends [text] now, or after the current turn when the agent is working. */
-    fun send(context: Context, text: String, files: List<String> = emptyList()) {
+    /** Sends [text] in the chat on screen now, or after its current turn when its agent is working. */
+    fun send(context: Context, text: String, files: List<String> = emptyList()) = send(context.applicationContext, current, text, files)
+
+    /** Sends [text] in [chat], on screen or not; a reply from a notification goes to the chat it came from. */
+    fun sendTo(context: Context, chat: String?, text: String) {
         val app = context.applicationContext
+        val run = runFor(chat) ?: chat?.let { id -> load(app, id)?.also { others += it } } ?: current
+        send(app, run, text, emptyList())
+        retire(run)
+    }
+
+    private fun send(app: Context, run: Run, text: String, files: List<String>) {
         val message = text.trim()
         if (message.isEmpty() && files.isEmpty()) return
-        cancelResend()
-        if (state == State.WORKING) {
-            queue += Queued(message, files)
+        cancelResend(run)
+        if (run.state == State.WORKING) {
+            run.queue += Queued(message, files)
             return
         }
-        if (state != State.IDLE) return
-        val id = chat ?: AgentChats.newId(app).also { id ->
+        // A chat belongs to its CLI, which must be the one installed to start a turn in it.
+        if (!installed || (run.chat != null && run.harness.id != harness.id && !run.harness.files.all { guestFileExists(app, it) })) return
+        val id = run.chat ?: AgentChats.newId(app).also { id ->
+            run.harness = harness
             AgentChats.start(AgentChats.file(app, id), harness.id)
-            chat = id
-            conversation = null
-            prefs(app).edit().putString(CHAT_KEY, id).apply()
+            run.chat = id
+            run.conversation = null
+            if (run === current) prefs(app).edit().putString(CHAT_KEY, id).apply()
         }
         val attached = AgentAttachments.adopt(app, id, files)
-        record(app, Entry.Asked(message, attached))
-        state = State.WORKING
-        val gen = ++generation
-        live = ""
-        liveThinking = ""
-        turnStarted = SystemClock.elapsedRealtime()
-        AgentHostService.start(app)?.let { serviceWarning(app, it) }
-        val current = harness
+        record(app, run, Entry.Asked(message, attached))
+        run.state = State.WORKING
+        val gen = ++run.generation
+        run.live = ""
+        run.liveThinking = ""
+        run.turnStarted = SystemClock.elapsedRealtime()
+        AgentHostService.start(app)?.let { serviceWarning(app, run, it) }
+        val cli = run.harness
         val prompt = AgentAttachments.prompt(message, attached)
-        turnPlanned = plan && current.plans
-        val options = AgentHarness.Options(model, turnPlanned, BRIEF, effort, permission, workspace(app))
-        val key = "${current.id}|$id|$model|$turnPlanned|$effort|$permission"
-        val resumed = conversation
-        background = false
-        approvals.clear()
-        approvalsChanged(app)
-        val kept = session
-        if (kept != null && sessionKey == key && kept.process.isAlive) {
-            main.removeCallbacks(reap)
-            turn = kept
+        val chosenModel = prefs(app).getString(modelKey(cli), null)
+        val chosenEffort = prefs(app).getString(effortKey(cli), null)?.takeIf { it in cli.efforts }
+        val chosenPermission = prefs(app).getString(permissionKey(cli), null)?.takeIf { p -> cli.permissions.any { it.id == p } }
+            ?: cli.permissions.first().id
+        run.turnPlanned = plan && cli.plans
+        val options = AgentHarness.Options(chosenModel, run.turnPlanned, BRIEF, chosenEffort, chosenPermission, workspace(app))
+        val key = "${cli.id}|$id|$chosenModel|${run.turnPlanned}|$chosenEffort|$chosenPermission|${options.workdir}"
+        val resumed = run.conversation
+        run.background = false
+        run.approvals.clear()
+        approvalsChanged(app, run)
+        val kept = run.session
+        if (kept != null && run.sessionKey == key && kept.process.isAlive) {
+            main.removeCallbacks(run.reap)
+            run.turn = kept
             kept.writingGeneration = gen
             kept.clearingCosts = prompt == "/clear"
             Thread({
@@ -336,176 +416,183 @@ object AgentHost {
                 // The process died between turns: the same message goes to a new one, which resumes the conversation.
                 main.post {
                     if (kept.writingGeneration == gen) kept.writingGeneration = null
-                    if (generation == gen && session === kept) {
+                    if (run.generation == gen && run.session === kept) {
                         if (!written) {
-                            dropSession()
-                            turn = null
-                            spawn(app, gen, current, prompt, resumed, options, key)
-                        } else kept.exitStatus?.let { processExited(app, kept, current, it) }
+                            dropSession(run)
+                            run.turn = null
+                            spawn(app, run, gen, cli, prompt, resumed, options, key)
+                        } else kept.exitStatus?.let { processExited(app, run, kept, cli, it) }
                     }
                 }
             }, "agent-input").start()
             return
         }
-        dropSession()
-        spawn(app, gen, current, prompt, resumed, options, key)
+        dropSession(run)
+        spawn(app, run, gen, cli, prompt, resumed, options, key)
     }
 
-    private fun spawn(app: Context, gen: Int, current: AgentHarness, prompt: String, resumed: String?, options: AgentHarness.Options, key: String) {
+    private fun spawn(
+        app: Context, run: Run, gen: Int, cli: AgentHarness, prompt: String, resumed: String?, options: AgentHarness.Options, key: String,
+    ) {
         val workdir = options.workdir
-        val command = current.turn(prompt, resumed, options)
-        val protocol = current.protocol()
+        val command = cli.turn(prompt, resumed, options)
+        val protocol = cli.protocol()
         var threadConversation = resumed
+        val logName = turnLog(run.chat ?: "new")
         Thread({
-            runCatching { current.prepare(LinuxRuntime.rootDir(app)) }
+            runCatching { cli.prepare(LinuxRuntime.rootDir(app)) }
             runCatching { AgentSetup.installHelpers(app) }
             val child = try {
                 guest(app, command, workdir).start()
             } catch (e: Exception) {
-                Log.w(TAG, "could not start ${current.name}", e)
-                main.post { if (generation == gen) finish(app, e.message ?: "could not start") }
+                Log.w(TAG, "could not start ${cli.name}", e)
+                main.post { if (run.generation == gen) finish(app, run, e.message ?: "could not start") }
                 return@Thread
             }
             val started = Turn(child, AgentProcesses.pidOf(child), protocol, child.outputStream).apply {
-                if (current === ClaudeCode) costs = AgentCostTracker()
+                if (cli === ClaudeCode) costs = AgentCostTracker()
             }
-                        main.post {
-                if (generation == gen && state == State.WORKING && turn == null) {
-                    turn = started
-                    session = started
-                    sessionKey = key
+            main.post {
+                if (run.generation == gen && run.state == State.WORKING && run.turn == null) {
+                    run.turn = started
+                    run.session = started
+                    run.sessionKey = key
                 } else AgentProcesses.killTree(started.pid)
             }
-            runCatching { started.write(protocol.input(prompt, resumed, options, started = true)) }.onFailure { lost(app, started, current, it) }
+            runCatching { started.write(protocol.input(prompt, resumed, options, started = true)) }.onFailure { lost(app, run, started, cli, it) }
             val raw = runCatching {
-                val log = File(app.filesDir, TURN_LOG).apply { parentFile?.mkdirs() }
-                log.renameTo(File(app.filesDir, "$TURN_LOG.1"))
+                val log = File(app.filesDir, logName).apply { parentFile?.mkdirs() }
+                log.renameTo(File(app.filesDir, "$logName.1"))
                 log.bufferedWriter()
             }.getOrNull()
             runCatching {
                 child.inputStream.bufferedReader().forEachLine { output ->
                     runCatching { raw?.apply { write(output); newLine(); flush() } }
                     val parsed = protocol.parse(output) ?: return@forEachLine
-                    if (parsed.reply.isNotEmpty()) runCatching { started.write(parsed.reply) }.onFailure { lost(app, started, current, it) }
+                    if (parsed.reply.isNotEmpty()) runCatching { started.write(parsed.reply) }.onFailure { lost(app, run, started, cli, it) }
                     parsed.conversation?.let { threadConversation = it }
                     val done = parsed.entries.any { it is Entry.Finished }
-                    val event = if (!done) parsed else runCatching { current.usage(LinuxRuntime.rootDir(app), threadConversation) }.getOrNull()
+                    val event = if (!done) parsed else runCatching { cli.usage(LinuxRuntime.rootDir(app), threadConversation) }.getOrNull()
                         ?.let { parsed.copy(context = it.context ?: parsed.context, window = it.window ?: parsed.window, limits = it.limits ?: parsed.limits) } ?: parsed
-                    main.post { if (turn === started || session === started) handle(app, started, event) }
+                    main.post { if (run.turn === started || run.session === started) handle(app, run, started, event) }
                 }
             }
             runCatching { raw?.close() }
             val status = runCatching { child.waitFor() }.getOrDefault(-1)
             main.post {
                 if (started.writingGeneration != null) started.exitStatus = status
-                else processExited(app, started, current, status)
+                else processExited(app, run, started, cli, status)
             }
         }, "agent-output").start()
     }
 
-    private fun processExited(app: Context, exited: Turn, current: AgentHarness, status: Int) {
-        if (session === exited) {
-            session = null
-            launchedBackground = false
-            main.removeCallbacks(reap)
-            AgentHostService.backgroundDone(app)
+    private fun processExited(app: Context, run: Run, exited: Turn, cli: AgentHarness, status: Int) {
+        if (run.session === exited) {
+            run.session = null
+            run.launchedBackground = false
+            main.removeCallbacks(run.reap)
+            if (!waitingForBackground()) AgentHostService.backgroundDone(app)
         }
-        if (turn === exited) {
-            turn = null
-            if (state == State.WORKING) finish(app, app.getString(R.string.agent_exited, current.name, status))
+        if (run.turn === exited) {
+            run.turn = null
+            if (run.state == State.WORKING) finish(app, run, app.getString(R.string.agent_exited, cli.name, status))
         }
+        retire(run)
     }
 
-    private fun serviceWarning(app: Context, error: Throwable) {
-        record(app, Entry.Notice("Unable to keep the agent running in the background: ${error.message ?: error.javaClass.simpleName}"))
+    private fun serviceWarning(app: Context, run: Run, error: Throwable) {
+        record(app, run, Entry.Notice("Unable to keep the agent running in the background: ${error.message ?: error.javaClass.simpleName}"))
     }
 
     /** One event from the CLI, which may belong to a turn it started on its own once the user's has ended. */
-    private fun handle(app: Context, from: Turn, event: AgentEvent) {
+    private fun handle(app: Context, run: Run, from: Turn, event: AgentEvent) {
         if (event.background) {
             // A leftover task answered before the user's message is not the user's turn; one the CLI started is its own.
-            if (background && state == State.WORKING) finish(app, event.backgroundError, usage = event.usage?.let { from.costs?.perTurn(it) ?: it })
+            if (run.background && run.state == State.WORKING) finish(app, run, event.backgroundError, usage = event.usage?.let { from.costs?.perTurn(it) ?: it })
             return
         }
         val content = event.text != null || event.thinking != null || event.approval != null || event.entries.any { it !is Entry.Finished }
-        if (content && state == State.IDLE && session === from) {
-            main.removeCallbacks(reap)
-            background = true
-            turn = from
-            turnPlanned = false
-            state = State.WORKING
-            live = ""
-            liveThinking = ""
-            turnStarted = SystemClock.elapsedRealtime()
-            AgentHostService.start(app)?.let { serviceWarning(app, it) }
+        if (content && run.state == State.IDLE && run.session === from) {
+            main.removeCallbacks(run.reap)
+            run.background = true
+            run.turn = from
+            run.turnPlanned = false
+            run.state = State.WORKING
+            run.live = ""
+            run.liveThinking = ""
+            run.turnStarted = SystemClock.elapsedRealtime()
+            AgentHostService.start(app)?.let { serviceWarning(app, run, it) }
         }
         val finished = event.entries.filterIsInstance<Entry.Finished>().firstOrNull()
-        if (finished != null && state == State.WORKING && from.clearingCosts) {
+        if (finished != null && run.state == State.WORKING && from.clearingCosts) {
             if (finished.error == null) from.costs?.reset()
             from.clearingCosts = false
         }
-        val applied = if (finished != null && state == State.WORKING && event.usage != null)
-            event.copy(usage = turnCost(from.costs?.perTurn(event.usage) ?: event.usage)) else event
-        apply(app, applied)
+        val applied = if (finished != null && run.state == State.WORKING && event.usage != null)
+            event.copy(usage = turnCost(run, from.costs?.perTurn(event.usage) ?: event.usage)) else event
+        apply(app, run, applied)
     }
 
     /** A CLI that reports the conversation's whole cost spent what this chat has not recorded yet. */
-    private fun turnCost(usage: Usage): Usage {
-        if (!harness.sessionCost) return usage
-        val recorded = entries.sumOf { (it as? Entry.Finished)?.usage?.costUsd ?: 0.0 }
+    private fun turnCost(run: Run, usage: Usage): Usage {
+        if (!run.harness.sessionCost) return usage
+        val recorded = run.entries.sumOf { (it as? Entry.Finished)?.usage?.costUsd ?: 0.0 }
         return usage.copy(costUsd = (usage.costUsd - recorded).coerceAtLeast(0.0))
     }
 
     /** Ends the CLI process kept between turns, and with it whatever it still runs in the background. */
-    private fun dropSession() {
-        main.removeCallbacks(reap)
-        launchedBackground = false
-        appContext?.let { AgentHostService.backgroundDone(it) }
-        val kept = session ?: return
-        session = null
+    private fun dropSession(run: Run) {
+        main.removeCallbacks(run.reap)
+        run.launchedBackground = false
+        val kept = run.session
+        run.session = null
+        if (!waitingForBackground()) appContext?.let { AgentHostService.backgroundDone(it) }
+        kept ?: return
         AgentProcesses.killTree(kept.pid)
         kept.process.destroy()
     }
 
-    /** Ends the turn now: its process and everything it started, a build included. */
-    fun stop(context: Context) {
-        val app = context.applicationContext
-        val running = turn
-        turn = null
-        queue.clear()
+    /** Ends the turn of the chat on screen now: its process and everything it started, a build included. */
+    fun stop(context: Context) = stop(context.applicationContext, current)
+
+    /** Stops every chat's agent, from the notification. */
+    fun stopAll(context: Context) {
+        for (run in all()) stop(context.applicationContext, run)
+    }
+
+    private fun stop(app: Context, run: Run) {
+        val running = run.turn
+        run.turn = null
+        run.queue.clear()
         if (running != null) {
             AgentProcesses.killTree(running.pid)
             running.process.destroy()
         }
-        dropSession()
-        if (state == State.WORKING) finish(app, null, stopped = true)
+        dropSession(run)
+        if (run.state == State.WORKING) finish(app, run, null, stopped = true)
+        retire(run)
     }
 
     fun unqueue(item: Queued) {
-        queue.remove(item)
+        current.queue.remove(item)
     }
 
     /** Sends [item] now: the running turn stops where it is, and the rest of the queue waits for the next one. */
     fun sendNow(context: Context, item: Queued) {
         val app = context.applicationContext
-        if (!queue.remove(item)) return
-        val rest = queue.toList()
-        stop(app)
-        queue.addAll(rest)
-        send(app, item.text, item.files)
+        val run = current
+        if (!run.queue.remove(item)) return
+        val rest = run.queue.toList()
+        stop(app, run)
+        run.queue.addAll(rest)
+        send(app, run, item.text, item.files)
     }
 
-    /** Starts a new conversation; the current one stays in the history. */
+    /** Starts a new conversation; the one on screen stays in the history, and goes on working if it is. */
     fun forget(context: Context) {
-        stop(context)
-        entries.clear()
-        if (chat != null) AgentAttachments.pending.clear()
-        chat = null
-        conversation = null
-        this.context = 0
-        window = 0
-        prefs(context).edit().remove(CHAT_KEY).apply()
-        state = if (installed) State.IDLE else State.MISSING
+        val app = context.applicationContext
+        if (current.chat == null && current.state != State.WORKING) return
+        show(app, Run(null).also { it.harness = harness })
     }
 
     /** A process for [command] in the Linux userland. Loopback adb is connected first so the agent reaches the phone. */
@@ -540,107 +627,117 @@ object AgentHost {
 
     fun workspace(app: Context): String = prefs(app).getString(WORKSPACE_KEY, null) ?: DEFAULT_WORKSPACE
 
+    /** A chat's next turn starts in the new folder; one working now finishes where it is. */
     fun chooseWorkspace(app: Context, path: String) {
         prefs(app).edit().putString(WORKSPACE_KEY, path.trim().ifEmpty { DEFAULT_WORKSPACE }).apply()
-        dropSession()
     }
 
-    private fun apply(app: Context, event: AgentEvent) {
-        event.conversation?.takeIf { it != conversation }?.let { id ->
-            conversation = id
-            chat?.let { AgentChats.appendConversation(AgentChats.file(app, it), id) }
+    private fun apply(app: Context, run: Run, event: AgentEvent) {
+        event.conversation?.takeIf { it != run.conversation }?.let { id ->
+            run.conversation = id
+            run.chat?.let { AgentChats.appendConversation(AgentChats.file(app, it), id) }
         }
-        event.text?.let { live += it }
-        event.thinking?.let { liveThinking += it }
+        event.text?.let { run.live += it }
+        event.thinking?.let { run.liveThinking += it }
         event.resolved?.let { id ->
-            approvals.removeAll { it.id == id }
-            approvalsChanged(app)
+            run.approvals.removeAll { it.id == id }
+            approvalsChanged(app, run)
         }
-        event.approval?.takeIf { a -> state == State.WORKING && approvals.none { it.id == a.id } }?.let {
-            approvals += it
-            approvalNoticed = true
-            AgentNotice.post(app, AgentNotice.Kind.APPROVAL, listOf(it.tool, it.detail).filter { s -> s.isNotEmpty() }.joinToString(": "))
+        event.approval?.takeIf { a -> run.state == State.WORKING && run.approvals.none { it.id == a.id } }?.let {
+            run.approvals += it
+            run.approvalNoticed = true
+            AgentNotice.post(app, run, AgentNotice.Kind.APPROVAL, listOf(it.tool, it.detail).filter { s -> s.isNotEmpty() }.joinToString(": "))
         }
-        event.context?.let { context = it }
-        event.window?.let { window = it }
+        event.context?.let { run.context = it }
+        event.window?.let { run.window = it }
         event.limits?.let { reported ->
-            limits = (limits.filter { old -> reported.none { it.minutes == old.minutes } } + reported).sortedBy { it.minutes }
-            prefs(app).edit().putString(limitsKey(harness), encodeLimits(limits)).apply()
+            val shown = run.harness.id == harness.id
+            val kept = if (shown) limits else decodeLimits(prefs(app).getString(limitsKey(run.harness), null))
+            val merged = (kept.filter { old -> reported.none { it.minutes == old.minutes } } + reported).sortedBy { it.minutes }
+            if (shown) limits = merged
+            prefs(app).edit().putString(limitsKey(run.harness), encodeLimits(merged)).apply()
         }
         for (entry in event.entries) when (entry) {
-            is Entry.Finished -> finish(app, entry.error, usage = event.usage)
+            is Entry.Finished -> finish(app, run, entry.error, usage = event.usage)
             else -> {
-                if (entry is Entry.Said) live = ""
-                if (entry is Entry.Thought) liveThinking = ""
-                record(app, entry)
+                if (entry is Entry.Said) run.live = ""
+                if (entry is Entry.Thought) run.liveThinking = ""
+                record(app, run, entry)
             }
         }
         AgentHostService.update(app)
     }
 
-    private fun finish(app: Context, error: String?, stopped: Boolean = false, usage: Usage? = null) {
-        if (state != State.WORKING) return
-        turn = null
-        approvals.clear()
-        approvalsChanged(app)
-        val answeredTask = background
-        background = false
-        main.removeCallbacks(reap)
-        if (session != null) main.postDelayed(reap, LINGER_MS)
-        live = ""
-        liveThinking = ""
-        val held = if (context > 0) (usage ?: Usage(0, 0.0, 0, 0)).copy(context = context, window = window) else usage
-        state = State.IDLE
-        unseen = true
-        failed = error != null
-        if (session != null && launchedBackground) {
-            AgentHostService.waitForBackground(app)?.let { serviceWarning(app, it) }
-        } else AgentHostService.stop(app)
-        record(app, Entry.Finished(error, stopped, held, planned = turnPlanned && !stopped && error == null))
+    private fun finish(app: Context, run: Run, error: String?, stopped: Boolean = false, usage: Usage? = null) {
+        if (run.state != State.WORKING) return
+        run.turn = null
+        run.approvals.clear()
+        approvalsChanged(app, run)
+        val answeredTask = run.background
+        run.background = false
+        main.removeCallbacks(run.reap)
+        // A chat off screen frees its CLI at once unless that CLI has work that can wake it.
+        if (run !== current && !run.launchedBackground && run.queue.isEmpty()) dropSession(run)
+        if (run.session != null) main.postDelayed(run.reap, LINGER_MS)
+        run.live = ""
+        run.liveThinking = ""
+        val held = if (run.context > 0) (usage ?: Usage(0, 0.0, 0, 0)).copy(context = run.context, window = run.window) else usage
+        run.state = State.IDLE
+        run.unseen = true
+        run.failed = error != null
+        when {
+            waitingForBackground() -> AgentHostService.waitForBackground(app)?.let { serviceWarning(app, run, it) }
+            working().isEmpty() -> AgentHostService.stop(app)
+            else -> AgentHostService.update(app)
+        }
+        record(app, run, Entry.Finished(error, stopped, held, planned = run.turnPlanned && !stopped && error == null))
         // Claude Code now and then ends a resumed turn at once without reading the message; nothing
         // happened, so the message is sent once more.
-        val asked = entries.lastOrNull { it is Entry.Asked } as? Entry.Asked
-        if (!stopped && error == null && !answeredTask && asked != null && answerless(entries) && !retrying) {
-            retrying = true
-            val retryChat = chat
-            resend = Runnable {
-                resend = null
-                if (state == State.IDLE && chat == retryChat) send(app, asked.text, asked.files) else retrying = false
+        val asked = run.entries.lastOrNull { it is Entry.Asked } as? Entry.Asked
+        if (!stopped && error == null && !answeredTask && asked != null && answerless(run.entries) && !run.retrying) {
+            run.retrying = true
+            run.resend = Runnable {
+                run.resend = null
+                if (run.state == State.IDLE) send(app, run, asked.text, asked.files) else run.retrying = false
+                retire(run)
             }.also { main.postDelayed(it, RETRY_MS) }
             return
         }
-        retrying = false
-        if (!stopped && queue.isNotEmpty()) {
-            val next = queue.removeAt(0)
-            send(app, next.text, next.files)
-        } else if (!stopped) notifyEnded(app, error)
+        run.retrying = false
+        if (!stopped && run.queue.isNotEmpty()) {
+            val next = run.queue.removeAt(0)
+            send(app, run, next.text, next.files)
+        } else {
+            if (!stopped) notifyEnded(app, run, error)
+            retire(run)
+        }
     }
 
-    private fun notifyEnded(app: Context, error: String?) {
-        val start = entries.indexOfLast { it is Entry.Asked }
-        val said = entries.subList(start + 1, entries.size).lastOrNull { it is Entry.Said } as? Entry.Said
+    private fun notifyEnded(app: Context, run: Run, error: String?) {
+        val start = run.entries.indexOfLast { it is Entry.Asked }
+        val said = run.entries.subList(start + 1, run.entries.size).lastOrNull { it is Entry.Said } as? Entry.Said
         val reply = said?.let { choices(it.text) }
         val kind = when {
             error != null -> AgentNotice.Kind.FAILED
             !reply?.options.isNullOrEmpty() -> AgentNotice.Kind.QUESTION
             else -> AgentNotice.Kind.DONE
         }
-        AgentNotice.post(app, kind, error ?: reply?.text?.takeIf { it.isNotBlank() }?.let { firstLine(it) } ?: "")
-        if (error == null) reply?.text?.let { AgentSpeech.say(app, it) }
+        AgentNotice.post(app, run, kind, error ?: reply?.text?.takeIf { it.isNotBlank() }?.let { firstLine(it) } ?: "")
+        if (error == null && run === current) reply?.text?.let { AgentSpeech.say(app, it) }
     }
 
     /** A message typed or retried by the user replaces the automatic resend. */
-    private fun cancelResend() {
-        val pending = resend ?: return
+    private fun cancelResend(run: Run) {
+        val pending = run.resend ?: return
         main.removeCallbacks(pending)
-        resend = null
-        retrying = false
+        run.resend = null
+        run.retrying = false
     }
 
-    private fun record(app: Context, entry: Entry) {
-        if (!AgentChats.merge(entries, entry)) return
-        if (entry is Entry.Used && entry.background) launchedBackground = true
-        chat?.let { AgentChats.append(AgentChats.file(app, it), entry) }
+    private fun record(app: Context, run: Run, entry: Entry) {
+        if (!AgentChats.merge(run.entries, entry)) return
+        if (entry is Entry.Used && entry.background) run.launchedBackground = true
+        run.chat?.let { AgentChats.append(AgentChats.file(app, it), entry) }
     }
 
     /** The last turn ended without saying or doing anything. */
@@ -658,11 +755,11 @@ object AgentHost {
         send(context, asked.text, asked.files)
     }
 
-    /** The tool call still running in this turn, if any. */
-    fun running(): Entry.Used? {
-        if (state != State.WORKING) return null
-        val start = entries.indexOfLast { it is Entry.Asked }
-        return entries.withIndex().lastOrNull { (i, e) -> i > start && e is Entry.Used && e.output == null }?.value as? Entry.Used
+    /** The tool call still running in [run]'s turn, if any. */
+    fun running(run: Run = current): Entry.Used? {
+        if (run.state != State.WORKING) return null
+        val start = run.entries.indexOfLast { it is Entry.Asked }
+        return run.entries.withIndex().lastOrNull { (i, e) -> i > start && e is Entry.Used && e.output == null }?.value as? Entry.Used
     }
 
     /** The latest todo list the agent wrote in this conversation. */
@@ -673,10 +770,10 @@ object AgentHost {
         appContext?.let { app ->
             claimOpenUrl(app)
             claimDeviceCode(app)
-            if (!available && state != State.WORKING) available = LinuxRuntime.hasRootfs(app)
+            if (!available && working().isEmpty()) available = LinuxRuntime.hasRootfs(app)
             AgentHostService.update(app)
         }
-        val busy = state == State.WORKING || AgentSetup.status.values.any { it == AgentSetup.Status.WORKING }
+        val busy = working().isNotEmpty() || AgentSetup.status.values.any { it == AgentSetup.Status.WORKING }
         main.postDelayed(::tick, if (busy) TICK_MS else IDLE_TICK_MS)
     }
 
@@ -736,8 +833,8 @@ object AgentHost {
     private const val OPEN_URL = "agent/open-url"
     private const val DEVICE_CODE = "agent/device-code"
     private const val WORKSPACE_KEY = "workspace"
-    /** The raw output of the latest turn, for working out what a CLI did when the chat shows nothing. */
-    private const val TURN_LOG = "agent/turn.log"
+    /** The raw output of a chat's latest turn, for working out what a CLI did when the chat shows nothing. */
+    private fun turnLog(chat: String) = "agent/logs/$chat.log"
     private const val RETRY_MS = 3_000L
     /** How long the CLI process stays open after a turn, waiting for background work to wake it. */
     private const val LINGER_MS = 20 * 60_000L

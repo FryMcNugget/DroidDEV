@@ -46,6 +46,13 @@ android {
         }
     }
 
+    lint {
+        // Compose 1.6's lint checks cannot read Kotlin 2.1 metadata and crash the run.
+        disable "UnrememberedMutableState", "UnrememberedMutableInteractionSource", "AutoboxingStateCreation"
+        // It flags producers that do assign value, for the same reason.
+        disable "ProduceStateDoesNotAssignValue"
+    }
+
     buildFeatures {
         compose true
         buildConfig true

@@ -288,4 +288,5 @@
     <string name="keys_name">Key name</string>
     <string name="keys_create">Create key</string>
     <string name="keys_hint">Each key gets a random password in a .properties file beside it, outside every repo. Back up /root/keys: an app signed with a lost key cannot be updated.</string>
+    <string name="agent_chats_working">%1$d chats working</string>
 </resources>

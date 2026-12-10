@@ -194,8 +194,8 @@ private fun AgentPageContent(
             if (visible && previousMode != null) window?.setSoftInputMode(previousMode)
         }
     }
-    remember { AgentHost.refresh(context) }
-    remember { AgentDrawerLayout.load(context) }
+    remember { AgentHost.refresh(context); true }
+    remember { AgentDrawerLayout.load(context); true }
     val inline = drawer && AgentDrawerLayout.inline
     LaunchedEffect(AgentHost.unseen, visible) { if (visible) AgentHost.seen() }
     // A stopped activity keeps its composition; the page is only on screen while its host is started.
@@ -211,7 +211,7 @@ private fun AgentPageContent(
         if (counts) dev.droiddev.agent.AgentNotice.chatOnScreen++
         onDispose { if (counts) dev.droiddev.agent.AgentNotice.chatOnScreen-- }
     }
-    remember { AgentSetup.check(context) }
+    remember { AgentSetup.check(context); true }
     var setup by rememberSaveable { mutableStateOf(false) }
     val draft = remember { AgentDraft.state(context) }
     if (setup || AgentHost.state == AgentHost.State.MISSING || !(AgentSetup.ready || AgentSetup.completed(context))) {
@@ -422,7 +422,7 @@ private fun AgentMenu(open: Boolean, onOpen: (Boolean) -> Unit, onPanel: (AgentP
                 if (AgentHost.harness == dev.droiddev.agent.ClaudeCode) HeaderAction(
                     Icons.Outlined.Extension, stringResource(R.string.agent_tools), size = 36.dp, tag = "agent-tools",
                 ) { onOpen(false); onPanel(AgentPanel.TOOLS) }
-                HeaderAction(Icons.Outlined.Add, stringResource(R.string.agent_new), enabled = !working && AgentHost.entries.isNotEmpty(), size = 36.dp, tag = "agent-new") {
+                HeaderAction(Icons.Outlined.Add, stringResource(R.string.agent_new), enabled = AgentHost.entries.isNotEmpty(), size = 36.dp, tag = "agent-new") {
                     onOpen(false)
                     AgentHost.forget(context)
                 }
