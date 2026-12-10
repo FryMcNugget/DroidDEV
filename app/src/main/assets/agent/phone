@@ -1,0 +1,52 @@
+#!/bin/bash
+# The phone, over DroidDEV's loopback adb: look at the screen, read crashes, install and drive apps.
+set -euo pipefail
+serial=${ADB_SERIAL:-127.0.0.1:5555}
+adb connect "$serial" >/dev/null 2>&1 || true
+a() { adb -s "$serial" "$@"; }
+usage() {
+  cat <<'USAGE'
+phone screenshot [file.png]     Screenshot of the screen (default /root/.cache/droiddev/screen.png); open it to look at it
+phone ui                        The screen's UI tree from uiautomator (text, ids, bounds, clickable)
+phone tap X Y | swipe X1 Y1 X2 Y2 [ms] | text "words" | key KEYCODE_BACK
+phone install app.apk           Install or update an APK without the install prompt
+phone launch PACKAGE            Start an app's launcher activity
+phone stop PACKAGE              Force-stop an app
+phone crash [PACKAGE]           The last crash (AndroidRuntime/tombstone) in the log, for one app or any
+phone log PACKAGE [seconds]     The app's own log lines, live, for a few seconds (default 10)
+phone top                       The app and activity in front
+phone shell CMD...              Any adb shell command (settings, pm, appops, dumpsys, cmd ...)
+USAGE
+}
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+  screenshot)
+    out=${1:-/root/.cache/droiddev/screen.png}
+    mkdir -p "$(dirname "$out")"
+    a exec-out screencap -p > "$out"
+    echo "$out" ;;
+  ui)
+    a shell uiautomator dump /sdcard/window_dump.xml >/dev/null
+    a exec-out cat /sdcard/window_dump.xml | sed 's/></>\n</g' |
+      grep -oE '(text|resource-id|content-desc|clickable|bounds)="[^"]*"' | paste -sd' ' | sed 's/ text=/\ntext=/g' ;;
+  tap) a shell input tap "$1" "$2" ;;
+  swipe) a shell input swipe "$@" ;;
+  text) a shell input text "$(printf '%s' "$*" | sed 's/ /%s/g')" ;;
+  key) a shell input keyevent "$1" ;;
+  install) a install -r -t "$1" ;;
+  launch) a shell monkey -p "$1" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 && echo "started $1" ;;
+  stop) a shell am force-stop "$1" ;;
+  crash)
+    if [ -n "${1:-}" ]; then
+      a logcat -d -b crash,main -v brief | grep -A40 -E "FATAL EXCEPTION|Process: $1" | tail -80
+    else
+      a logcat -d -b crash -v brief | tail -80
+    fi ;;
+  log)
+    pid=$(a shell pidof "$1" || true)
+    [ -n "$pid" ] || { echo "$1 is not running"; exit 1; }
+    timeout "${2:-10}" adb -s "$serial" logcat -v brief --pid="$pid" || true ;;
+  top) a shell dumpsys activity activities | grep -m1 -E "topResumedActivity|mResumedActivity" ;;
+  shell) a shell "$@" ;;
+  *) usage ;;
+esac

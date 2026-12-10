@@ -1,0 +1,24 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- antenna -->
+    <path android:strokeColor="#3DDC84" android:strokeWidth="2.4" android:strokeLineCap="round" android:pathData="M54,27 L54,20" />
+    <path android:fillColor="#3DDC84" android:pathData="M54,15.2 a3.4,3.4 0 1,0 0.01,0 Z" />
+    <!-- ears -->
+    <path android:fillColor="#2EB86C" android:pathData="M31,35 h5 v10 h-5 a2,2 0 0,1 -2,-2 v-6 a2,2 0 0,1 2,-2 Z" />
+    <path android:fillColor="#2EB86C" android:pathData="M72,35 h5 a2,2 0 0,1 2,2 v6 a2,2 0 0,1 -2,2 h-5 Z" />
+    <!-- head -->
+    <path android:fillColor="#3DDC84" android:pathData="M43,26 h22 a8,8 0 0,1 8,8 v12 a8,8 0 0,1 -8,8 h-22 a8,8 0 0,1 -8,-8 v-12 a8,8 0 0,1 8,-8 Z" />
+    <!-- visor and eyes -->
+    <path android:fillColor="#0E1A13" android:pathData="M42,34 h24 a4,4 0 0,1 4,4 v2 a4,4 0 0,1 -4,4 h-24 a4,4 0 0,1 -4,-4 v-2 a4,4 0 0,1 4,-4 Z" />
+    <path android:fillColor="#9BFFC8" android:pathData="M47.5,36.2 a2.8,2.8 0 1,0 0.01,0 Z" />
+    <path android:fillColor="#9BFFC8" android:pathData="M60.5,36.2 a2.8,2.8 0 1,0 0.01,0 Z" />
+    <!-- laptop lid, seen from behind -->
+    <path android:fillColor="#2B3330" android:pathData="M32,52 h44 a3,3 0 0,1 3,3 v21 h-50 v-21 a3,3 0 0,1 3,-3 Z" />
+    <path android:strokeColor="#3DDC84" android:strokeWidth="2.4" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M48,59.5 L43,64 L48,68.5 M56.5,58.5 L51.5,69.5 M60,59.5 L65,64 L60,68.5" />
+    <!-- laptop base -->
+    <path android:fillColor="#56605B" android:pathData="M25,76 h58 l-3,4 a2,2 0 0,1 -1.6,0.8 h-48.8 a2,2 0 0,1 -1.6,-0.8 Z" />
+    <!-- hands on the lid -->
+    <path android:fillColor="#3DDC84" android:pathData="M37,48.5 a4,4 0 1,0 0.01,0 Z" />
+    <path android:fillColor="#3DDC84" android:pathData="M71,48.5 a4,4 0 1,0 0.01,0 Z" />
+</vector>

@@ -1,0 +1,6 @@
+* text=auto
+app/src/main/assets/** text eol=lf
+tools/** text eol=lf
+gradlew text eol=lf
+*.so binary
+*.jar binary

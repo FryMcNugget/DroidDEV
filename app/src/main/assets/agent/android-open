@@ -1,0 +1,14 @@
+#!/bin/sh
+# Opens a URL in the phone's browser through DroidDEV.
+url=$1
+[ -n "$url" ] || exit 1
+inbox=${DD_AGENT_INBOX:-}
+if [ -n "$inbox" ] && [ -d "$inbox" ]; then
+  rm -f "$inbox/open-url.failed"
+  printf '%s\n' "$url" > "$inbox/open-url.part" && mv -f "$inbox/open-url.part" "$inbox/open-url"
+  i=0
+  while [ $i -lt 30 ] && [ -e "$inbox/open-url" ]; do sleep 0.2; i=$((i + 1)); done
+  [ -e "$inbox/open-url" ] || [ -e "$inbox/open-url.failed" ] || exit 0
+  rm -f "$inbox/open-url" "$inbox/open-url.failed"
+fi
+echo "Open this on any device: $url" >&2

@@ -1,0 +1,73 @@
+#!/bin/bash
+# Installs what building Android apps on the phone needs: JDK 17, the Android SDK, and Google's
+# x86-64 aapt2 under qemu-user, which Gradle is told to use for every project.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+echo "Installing JDK 17 and packaging tools"
+apt-get update -q
+apt-get install -y --no-install-recommends openjdk-17-jdk-headless qemu-user zipalign apksigner unzip zip curl ca-certificates
+
+# Google publishes aapt2 for x86-64 Linux only; it runs here under qemu-user with Ubuntu's x86-64 runtime.
+x86=$HOME/x86root
+mkdir -p "$HOME/aapt2/x86" "$x86/etc"
+if [ ! -x "$HOME/aapt2/x86/aapt2" ]; then
+  echo "Fetching aapt2"
+  aapt2=$(curl -fsSL "https://dl.google.com/android/maven2/com/android/tools/build/aapt2/maven-metadata.xml" |
+    grep -oE '<version>[0-9.]+-[0-9]+</version>' | sed 's/<[^>]*>//g' | sort -V | tail -1)
+  [ -n "$aapt2" ] || { echo "Could not find Google's aapt2" >&2; exit 1; }
+  curl -fsSL -o "$tmp/aapt2.jar" "https://dl.google.com/android/maven2/com/android/tools/build/aapt2/$aapt2/aapt2-$aapt2-linux.jar"
+  unzip -o -q "$tmp/aapt2.jar" aapt2 -d "$HOME/aapt2/x86"
+  chmod +x "$HOME/aapt2/x86/aapt2"
+fi
+if [ ! -e "$x86/lib64/ld-linux-x86-64.so.2" ]; then
+  echo "Fetching the x86-64 runtime aapt2 needs"
+  codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+  curl -fsSL "https://archive.ubuntu.com/ubuntu/dists/$codename/main/binary-amd64/Packages.gz" | gunzip > "$tmp/amd64-packages"
+  for package in libc6 libgcc-s1 libstdc++6 zlib1g; do
+    read -r file sum < <(awk -v p="$package" '$0 == "Package: " p {found = 1} found && /^Filename:/ {f = $2}
+      found && /^SHA256:/ {s = $2} found && /^$/ {exit} END {print f, s}' "$tmp/amd64-packages")
+    [ -n "$sum" ] || { echo "$package is not in Ubuntu $codename's amd64 index" >&2; exit 1; }
+    curl -fsSL -o "$tmp/$package.deb" "https://archive.ubuntu.com/ubuntu/$file"
+    echo "$sum  $tmp/$package.deb" | sha256sum -c --quiet -
+    dpkg-deb -x "$tmp/$package.deb" "$x86"
+  done
+  ln -sfn usr/lib64 "$x86/lib64"
+  ln -sfn usr/lib "$x86/lib"
+  : > "$x86/etc/ld.so.preload"
+fi
+# AGP only accepts a custom aapt2 whose file is named aapt2.
+printf '#!/bin/sh\nexec qemu-x86_64 -L %s %s/aapt2/x86/aapt2 "$@"\n' "$x86" "$HOME" > "$HOME/aapt2/aapt2"
+chmod +x "$HOME/aapt2/aapt2"
+"$HOME/aapt2/aapt2" version
+
+sdk=$HOME/android-sdk
+if [ ! -x "$sdk/cmdline-tools/latest/bin/sdkmanager" ]; then
+  echo "Fetching the Android SDK command-line tools"
+  mkdir -p "$sdk/cmdline-tools"
+  curl -fsSL -o "$tmp/cmdline-tools.zip" https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+  unzip -q -o "$tmp/cmdline-tools.zip" -d "$sdk/cmdline-tools"
+  rm -rf "$sdk/cmdline-tools/latest"
+  mv "$sdk/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+fi
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64
+echo "Installing SDK platforms 34 and 35"
+(set +o pipefail; yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null)
+"$sdk/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+# The SDK's build-tools binaries are x86-64; the arm64 ones from apt take their place.
+for tool in zipalign; do
+  [ -e "$sdk/build-tools/35.0.0/$tool" ] && ln -sf "/usr/bin/$tool" "$sdk/build-tools/35.0.0/$tool"
+done
+ln -sf "$HOME/aapt2/aapt2" "$sdk/build-tools/35.0.0/aapt2"
+
+mkdir -p "$HOME/.gradle"
+props=$HOME/.gradle/gradle.properties
+touch "$props"
+set_prop() { grep -q "^$1=" "$props" && sed -i "s|^$1=.*|$1=$2|" "$props" || echo "$1=$2" >> "$props"; }
+set_prop android.aapt2FromMavenOverride "$HOME/aapt2/aapt2"
+set_prop org.gradle.jvmargs "-Xmx2g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
+set_prop kotlin.daemon.jvmargs "-Xmx1536m"
+set_prop org.gradle.workers.max "4"
+echo "Android build tools are ready"
